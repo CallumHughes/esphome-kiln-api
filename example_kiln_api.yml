@@ -5,8 +5,8 @@ captive_portal:
 # Enable webserver
 web_server:
   port: 80
-  css_url: https://kiln-controller.s3.eu-central-1.amazonaws.com/assets/index.css
-  js_url: https://kiln-controller.s3.eu-central-1.amazonaws.com/assets/index.js
+  css_url: https://callumhughes.github.io/kiln-ui/index.css
+  js_url: https://callumhughes.github.io/kiln-ui/index.js
 
 # Enable ota
 ota:

@@ -1,12 +1,13 @@
 #include "kiln_api.h"
 #include "esphome.h"
-#include <esp_http_server.h>
 #include <cmath>
 
 namespace esphome {
 namespace kiln_api {
 
 static const char *TAG = "kiln_api_0.2.2";
+// largest schedule request body accepted, in bytes (exclusive)
+static const size_t MAX_BODY_SIZE = 4096;
 
 
 void KilnApi::setup() {
@@ -88,99 +89,113 @@ void KilnApi::handle_schedule_request(AsyncWebServerRequest *request) {
       return;
     }
 
-    // reset current progress
-    this->reset_progress();
+    // web_server_idf delivers application/json bodies through handleBody() before
+    // calling handleRequest(), so the body is already buffered in body_. It only
+    // belongs to this request if it is complete and matches this request's
+    // Content-Length: an earlier request that dropped mid-body never reaches
+    // handleRequest(), so its partial body can still be sitting in body_.
+    bool body_complete = !this->body_.empty() && this->body_.size() == this->body_total_ &&
+                         request->contentLength() == this->body_total_;
+    if (this->body_too_large_ || !body_complete) {
+      AsyncWebServerResponse *err = request->beginResponse(500, "application/json",
+        "{\"status\": \"error\", \"reason\": \"invalid or missing JSON body\"}");
+      request->send(err);
+      return;
+    }
+    ESP_LOGD(TAG, "Received body: %s", this->body_.c_str());
 
+    // parse and validate into locals first, so a rejected request leaves any
+    // running schedule untouched
+    bool parse_ok = false;
+    std::string parse_error;
+    std::string name;
+    std::vector<std::array<int, 3>> steps;
+    json::parse_json(this->body_, [&](JsonObject x) -> bool {
+      if (x["name"].is<JsonVariant>() && x["schedule"].is<JsonVariant>()) {
+        JsonArrayConst parsed = x["schedule"].as<JsonArrayConst>();
+        if (parsed.size() == 0) {
+          parse_error = "schedule must not be empty";
+          return true;
+        }
+        for (JsonVariantConst step : parsed) {
+          JsonArrayConst arr = step.as<JsonArrayConst>();
+          if (arr.size() != 3) {
+            parse_error = "each step must have exactly 3 values [ramp, target, hold]";
+            return true;
+          }
+          int ramp_val = arr[0].as<int>();
+          int target_val = arr[1].as<int>();
+          int hold_val = arr[2].as<int>();
+          if (ramp_val <= 0 || ramp_val > 9999) {
+            parse_error = "ramp must be between 1 and 9999 (deg/h)";
+            return true;
+          }
+          if (target_val <= 0 || target_val > 1400) {
+            parse_error = "target temperature must be between 1 and 1400";
+            return true;
+          }
+          if (hold_val < 0 || hold_val > 43200) {
+            parse_error = "hold must be between 0 and 43200 minutes";
+            return true;
+          }
+          steps.push_back({ramp_val, target_val, hold_val});
+        }
+        name = x["name"].as<std::string>();
+        parse_ok = true;
+      }
+      return true;
+    });
+    if (!parse_ok) {
+      std::string reason = parse_error.empty() ? "missing name or schedule key in JSON" : parse_error;
+      std::string body = "{\"status\": \"error\", \"reason\": \"" + reason + "\"}";
+      AsyncWebServerResponse *err = request->beginResponse(500, "application/json", body);
+      request->send(err);
+      return;
+    }
+
+    // request is valid: replace any current progress with the new schedule
+    this->reset_progress();
     // set the target temperature to the current temperature for the update loop to start at the right temp
     kiln_->target_temperature = kiln_->current_temperature;
     // set the schedule start temperature to the current (rounded to nearest degree)
     this->schedule_start_temperature = static_cast<int>(lroundf(kiln_->target_temperature));
+    this->schedule_name = std::move(name);
+    this->schedule = std::move(steps);
 
-    // Read body directly from the ESP-IDF httpd request
-    // The IDF web server doesn't call handleBody for application/json content types
-    httpd_req_t *req = *request;  // AsyncWebServerRequest has operator httpd_req_t*
-    size_t content_len = request->contentLength();
-
-    if (content_len > 0 && content_len < 4096) {
-      std::string body_str;
-      body_str.resize(content_len);
-      int ret = httpd_req_recv(req, &body_str[0], content_len);
-
-      if (ret > 0) {
-        body_str.resize(ret);
-        ESP_LOGD(TAG, "Received body: %s", body_str.c_str());
-
-        bool parse_ok = false;
-        std::string parse_error;
-        json::parse_json(body_str, [&](JsonObject x) -> bool {
-          if (x["name"].is<JsonVariant>() && x["schedule"].is<JsonVariant>()) {
-            JsonArrayConst parsed = x["schedule"].as<JsonArrayConst>();
-            if (parsed.size() == 0) {
-              parse_error = "schedule must not be empty";
-              return true;
-            }
-            std::vector<std::array<int, 3>> steps;
-            for (JsonVariantConst step : parsed) {
-              JsonArrayConst arr = step.as<JsonArrayConst>();
-              if (arr.size() != 3) {
-                parse_error = "each step must have exactly 3 values [ramp, target, hold]";
-                return true;
-              }
-              int ramp_val = arr[0].as<int>();
-              int target_val = arr[1].as<int>();
-              int hold_val = arr[2].as<int>();
-              if (ramp_val <= 0 || ramp_val > 9999) {
-                parse_error = "ramp must be between 1 and 9999 (deg/h)";
-                return true;
-              }
-              if (target_val <= 0 || target_val > 1400) {
-                parse_error = "target temperature must be between 1 and 1400";
-                return true;
-              }
-              if (hold_val < 0 || hold_val > 43200) {
-                parse_error = "hold must be between 0 and 43200 minutes";
-                return true;
-              }
-              steps.push_back({ramp_val, target_val, hold_val});
-            }
-            this->schedule_name.assign(x["name"].as<std::string>());
-            this->schedule = std::move(steps);
-            parse_ok = true;
-          }
-          return true;
-        });
-        if (!parse_ok) {
-          std::string reason = parse_error.empty() ? "missing name or schedule key in JSON" : parse_error;
-          std::string body = "{\"status\": \"error\", \"reason\": \"" + reason + "\"}";
-          AsyncWebServerResponse *err = request->beginResponse(500, "application/json", body);
-          request->send(err);
-          return;
-        }
-        ESP_LOGI(TAG, "Starting schedule %s, heating kiln", this->schedule_name.c_str());
-        auto now = this->time_->now();
-        this->started_at_ = now.is_valid() ? now.timestamp : 0;
-        this->pending_mode_ = climate::CLIMATE_MODE_HEAT;
-        this->pending_mode_countdown_ = 2;
-        this->pending_mode_change_ = true;
-        {
-          AsyncWebServerResponse *response = request->beginResponse(200, "application/json", "{\"status\": \"ok\"}");
-          request->send(response);
-        }
-      } else {
-        ESP_LOGW(TAG, "Failed to read request body, ret=%d", ret);
-        AsyncWebServerResponse *err = request->beginResponse(500, "application/json", "{\"status\": \"error\", \"reason\": \"failed to read body\"}");
-        request->send(err);
-      }
-    } else {
-      AsyncWebServerResponse *err = request->beginResponse(500, "application/json", "{\"status\": \"error\", \"reason\": \"invalid or missing JSON body\"}");
-      request->send(err);
-    }
+    ESP_LOGI(TAG, "Starting schedule %s, heating kiln", this->schedule_name.c_str());
+    auto now = this->time_->now();
+    this->started_at_ = now.is_valid() ? now.timestamp : 0;
+    this->pending_mode_ = climate::CLIMATE_MODE_HEAT;
+    this->pending_mode_countdown_ = 2;
+    this->pending_mode_change_ = true;
+    AsyncWebServerResponse *response = request->beginResponse(200, "application/json", "{\"status\": \"ok\"}");
+    request->send(response);
   } else {  // unsupported method
     request->send(405, "text/plain", "Method Not Allowed");
   }
 }
 
+void KilnApi::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+  if (index == 0) {
+    this->body_.clear();
+    this->body_total_ = total;
+    this->body_too_large_ = total >= MAX_BODY_SIZE;
+    if (!this->body_too_large_)
+      this->body_.reserve(total);
+  }
+  if (!this->body_too_large_)
+    this->body_.append(reinterpret_cast<const char *>(data), len);
+}
+
 void KilnApi::handleRequest(AsyncWebServerRequest *request) {
+  this->dispatch_request_(request);
+  // a buffered body belongs to this request only
+  this->body_.clear();
+  this->body_too_large_ = false;
+  this->body_total_ = 0;
+}
+
+void KilnApi::dispatch_request_(AsyncWebServerRequest *request) {
   char url_buf[513] = {};
   request->url_to(url_buf);
   std::string_view url(url_buf);

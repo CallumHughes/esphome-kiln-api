@@ -23,6 +23,7 @@ class KilnApi : public PollingComponent, public AsyncWebHandler {
   void set_request_handler(RequestHandler *handler) { handler_ = handler; };
   bool canHandle(AsyncWebServerRequest *request) const override;
   void handleRequest(AsyncWebServerRequest *request) override;
+  void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) override;
   bool isRequestHandlerTrivial() const override;
 
   // handle /schedule request
@@ -44,10 +45,20 @@ class KilnApi : public PollingComponent, public AsyncWebHandler {
   void set_kiln_mode(climate::ClimateMode mode);
 
  protected:
+  // route a request to the matching /kiln endpoint handler
+  void dispatch_request_(AsyncWebServerRequest *request);
+
   web_server_base::WebServerBase *base_;
   pid::PIDClimate *kiln_;
   time::RealTimeClock *time_;
   RequestHandler *handler_;
+
+  // request body, delivered through handleBody() before handleRequest()
+  std::string body_;
+  bool body_too_large_ = false;
+  // length the body declared when it started; body_ is only usable once it
+  // holds exactly this many bytes and the request reports the same length
+  size_t body_total_ = 0;
 
   // unix epoch timestamp of schedule start (0 = not running or NTP not synced)
   time_t started_at_ = 0;
